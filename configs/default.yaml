@@ -1,0 +1,32 @@
+seed: 42
+
+paths:
+  work_dir: /content/drive/MyDrive/glasses_cv   # dữ liệu và checkpoint ở Drive
+  local_dir: /content/data
+
+dataset:
+  target_n: 10000
+  split_props: [0.8, 0.1, 0.1]    # train, val, test
+  cap_eval: 8                        # tối đa ảnh / (người, nhãn) ở Val/Test
+
+filters:
+  min_iod_px: 100
+  require_baseline_fit: true
+  max_abs_yaw_pitch: 30
+  second_face_ratio: 0.25
+
+identity:
+  t_same: 0.45                       # cosine >= ngưỡng: gộp cùng người
+  t_dup: 0.95                        # cosine >= ngưỡng: ảnh trùng
+
+crop:                                # tính theo IOD (khoảng cách hai tâm mắt)
+  roi:  {up: 0.8, down: 1.0, half_w: 1.5, out_w: 320}
+  base: {up: 2.1, down: 2.4, half_w: 1.65}
+
+train:
+  model: resnet18
+  epochs: 12
+  lr: 3.0e-4          # viết 3.0e-4, không phải 3e-4 (PyYAML đọc 3e-4 thành chuỗi)
+  weight_decay: 1.0e-4
+  patience: 4
+  batch: {roi: 64, base: 32}
