@@ -50,3 +50,21 @@ def match_by_bins(df, col="iod", n_bins=8, seed=42):
         n0 = int(min(len(g0), len(g1) * (1 - p) / p))
         keep += [g1.sample(n1, random_state=seed), g0.sample(n0, random_state=seed)]
     return pd.concat(keep).sort_index()
+
+def strip_stats(gray, eye_row, ppi, start, end, half_w=1.0):
+    """Thống kê chất lượng ảnh trên một DẢI ngang của ảnh toàn mặt (không chứa kính nếu chọn dải đúng).
+
+    start/end: khoảng cách tới đường nối hai mắt, đơn vị IOD (dương = xuống dưới, âm = lên trên).
+    eye_row: hàng pixel của đường nối hai mắt; ppi: pixel trên mỗi IOD; half_w: nửa bề rộng dải quanh
+    giữa ảnh (đơn vị IOD). Gọng kính nằm quanh mắt nên dải trán / phần mặt dưới không bị ảnh hưởng bởi kính,
+    còn dải quanh mắt chứa chính gọng kính (dùng làm đối chứng dương).
+    """
+    h, w = gray.shape
+    r0, r1 = int(round(eye_row + start * ppi)), int(round(eye_row + end * ppi))
+    c0, c1 = int(round(w / 2 - half_w * ppi)), int(round(w / 2 + half_w * ppi))
+    r0, r1, c0, c1 = max(r0, 0), min(r1, h), max(c0, 0), min(c1, w)
+    if r1 <= r0 or c1 <= c0:
+        raise ValueError("dải nằm ngoài ảnh")
+    patch = gray[r0:r1, c0:c1]
+    ok, buf = cv2.imencode(".jpg", patch, [int(cv2.IMWRITE_JPEG_QUALITY), 95])   # dung lượng JPEG của chính dải này
+    return image_stats(patch, len(buf) / 1024)

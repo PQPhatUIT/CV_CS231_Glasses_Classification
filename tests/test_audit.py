@@ -1,52 +1,119 @@
-"""Audit shortcut: hai lớp ảnh có khác nhau ở thứ KHÔNG liên quan đến kính không?"""
-import cv2
+"""Test cho audit.py: phát hiện shortcut và cân lại theo bin."""
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.metrics import roc_auc_score
+import pytest
 
-# Đặc trưng "không liên quan kính": cỡ mặt/ảnh gốc, tư thế, thống kê ảnh đã cắt
-FEATS = ["iod", "w", "h", "face_w", "yaw", "pitch", "roll_abs",
-         "lap_var", "bright", "contrast", "file_kb"]
+from glasses.audit import group_auc, image_stats, match_by_bins, single_feature_auc, strip_stats
 
 
-def image_stats(gray, file_kb):
-    """Độ nét (phương sai Laplacian), độ sáng, độ tương phản của ảnh xám + dung lượng file."""
-    return {"lap_var": float(cv2.Laplacian(gray, cv2.CV_64F).var()),
-            "bright": float(gray.mean()), "contrast": float(gray.std()), "file_kb": float(file_kb)}
+@pytest.fixture
+def biased():
+    """Dữ liệu có shortcut: ảnh nhãn 1 có IOD cao hơn; 'noise' không liên quan nhãn."""
+    rng = np.random.default_rng(0)
+    n = 4000
+    label = (rng.random(n) < 0.4).astype(int)
+    return pd.DataFrame({"label": label,
+                         "iod": rng.normal(110, 20, n) + 15 * label,
+                         "noise": rng.normal(0, 1, n)})
 
 
-def single_feature_auc(df, feats=FEATS):
-    """AUC của từng đặc trưng đứng một mình, lấy max(auc, 1-auc) để không phụ thuộc chiều.
-
-    0.5 = đặc trưng không phân biệt được hai lớp; càng gần 1 càng nguy cơ shortcut.
-    """
-    rows = []
-    for f in feats:
-        a = roc_auc_score(df["label"], df[f].fillna(df[f].median()))
-        rows.append({"feature": f, "auc": max(a, 1 - a), "cao hơn ở nhãn": 1 if a > 0.5 else 0})
-    return pd.DataFrame(rows).sort_values("auc", ascending=False).reset_index(drop=True)
+# ---------- image_stats ----------
+def test_image_stats_sharp_vs_blurred():
+    import cv2
+    rng = np.random.default_rng(0)
+    sharp = rng.integers(0, 255, (64, 64), dtype=np.uint8)
+    blurred = cv2.GaussianBlur(sharp, (9, 9), 3)
+    assert image_stats(sharp, 10)["lap_var"] > 10 * image_stats(blurred, 10)["lap_var"]
 
 
-def group_auc(cols, train, evals, seed=42):
-    """Học trên Train chỉ với các cột `cols`, trả AUC trên từng tập trong `evals` (dict tên -> DataFrame)."""
-    clf = HistGradientBoostingClassifier(max_iter=200, learning_rate=0.05, random_state=seed)
-    clf.fit(train[cols], train["label"])
-    return {k: roc_auc_score(d["label"], clf.predict_proba(d[cols])[:, 1]) for k, d in evals.items()}
+def test_image_stats_constant_image():
+    s = image_stats(np.full((32, 32), 120, np.uint8), file_kb=3.5)
+    assert s["bright"] == 120 and s["contrast"] == 0 and s["lap_var"] == 0 and s["file_kb"] == 3.5
 
 
-def match_by_bins(df, col="iod", n_bins=8, seed=42):
-    """Cân Train: trong mỗi bin của `col`, giữ tỉ lệ nhãn bằng tỉ lệ nhãn chung.
+# ---------- single_feature_auc ----------
+def test_single_feature_auc_flags_biased_feature_and_not_noise(biased):
+    r = single_feature_auc(biased, ["iod", "noise"]).set_index("feature")
+    assert r.loc["iod", "auc"] > 0.65
+    assert r.loc["noise", "auc"] < 0.55
 
-    Nhờ vậy `col` (vd IOD) không còn dự đoán được nhãn. Đổi lại bỏ bớt ảnh của lớp đông hơn
-    trong mỗi bin. Chỉ nên áp dụng cho Train.
-    """
-    p = df["label"].mean()
-    bins = pd.qcut(df[col], n_bins, duplicates="drop")
-    keep = []
-    for _, g in df.groupby(bins, observed=True):
-        g1, g0 = g[g["label"] == 1], g[g["label"] == 0]
-        n1 = int(min(len(g1), len(g0) * p / (1 - p)))
-        n0 = int(min(len(g0), len(g1) * (1 - p) / p))
-        keep += [g1.sample(n1, random_state=seed), g0.sample(n0, random_state=seed)]
-    return pd.concat(keep).sort_index()
+
+def test_single_feature_auc_is_direction_free():
+    df = pd.DataFrame({"label": [0, 0, 0, 1, 1, 1], "up": [1, 2, 3, 4, 5, 6], "down": [6, 5, 4, 3, 2, 1]})
+    r = single_feature_auc(df, ["up", "down"]).set_index("feature")
+    assert r.loc["up", "auc"] == r.loc["down", "auc"] == 1.0
+    assert r.loc["up", "cao hơn ở nhãn"] == 1 and r.loc["down", "cao hơn ở nhãn"] == 0
+
+
+def test_single_feature_auc_tolerates_missing_values(biased):
+    biased.loc[::10, "iod"] = np.nan
+    r = single_feature_auc(biased, ["iod"])
+    assert 0.5 <= r.auc[0] <= 1.0
+
+
+# ---------- group_auc ----------
+def test_group_auc_high_for_biased_and_low_for_noise(biased):
+    tr, ev = biased.iloc[:3000], biased.iloc[3000:]
+    assert group_auc(["iod"], tr, {"ev": ev})["ev"] > 0.65
+    assert group_auc(["noise"], tr, {"ev": ev})["ev"] < 0.57
+
+
+# ---------- match_by_bins ----------
+def test_match_by_bins_removes_the_shortcut(biased):
+    before = single_feature_auc(biased, ["iod"]).auc[0]
+    matched = match_by_bins(biased, "iod", n_bins=8, seed=1)
+    after = single_feature_auc(matched, ["iod"]).auc[0]
+    assert before > 0.65 and after < 0.58
+
+
+def test_match_by_bins_keeps_overall_label_ratio_and_only_removes_rows(biased):
+    matched = match_by_bins(biased, "iod", n_bins=8, seed=1)
+    assert matched.index.isin(biased.index).all()                 # chỉ bỏ bớt dòng, không tạo dòng mới
+    assert len(matched) < len(biased)
+    assert matched.label.mean() == pytest.approx(biased.label.mean(), abs=0.02)
+
+
+def test_match_by_bins_is_deterministic_and_does_not_modify_input(biased):
+    snapshot = biased.copy()
+    a = match_by_bins(biased, "iod", seed=3)
+    b = match_by_bins(biased, "iod", seed=3)
+    assert a.index.equals(b.index)
+    pd.testing.assert_frame_equal(biased, snapshot)
+
+
+# ---------- strip_stats ----------
+PPI, EYE_ROW = 100.0, 200.0                      # ảnh giả 480x352: đường mắt ở hàng 200, 100 px / IOD
+
+
+def banded_image():
+    """Ảnh 480x352: hàng 20..80 (trán) = 200, hàng 320..400 (mặt dưới) = 50, còn lại = 128."""
+    g = np.full((480, 352), 128, np.uint8)
+    g[20:80, :] = 200
+    g[320:400, :] = 50
+    return g
+
+
+def test_strip_stats_reads_the_requested_rows():
+    g = banded_image()
+    assert strip_stats(g, EYE_ROW, PPI, -1.8, -1.2)["bright"] == 200     # hàng 20..80
+    assert strip_stats(g, EYE_ROW, PPI, 1.2, 2.0)["bright"] == 50        # hàng 320..400
+
+
+def test_strip_stats_respects_width():
+    g = np.full((480, 352), 255, np.uint8)
+    g[:, 76:276] = 0                                                     # chỉ ±1 IOD quanh giữa ảnh (cột 76..276) là 0
+    assert strip_stats(g, EYE_ROW, PPI, -1.0, 0.0, half_w=1.0)["bright"] == 0
+
+
+def test_strip_stats_edges_only_where_they_are():
+    rng = np.random.default_rng(0)
+    g = np.full((480, 352), 128, np.uint8)
+    g[180:260, :] = rng.integers(0, 255, (80, 352), dtype=np.uint8)      # "gọng kính": nhiều cạnh quanh đường mắt
+    eyes = strip_stats(g, EYE_ROW, PPI, -0.2, 0.6)["lap_var"]
+    forehead = strip_stats(g, EYE_ROW, PPI, -1.8, -1.2)["lap_var"]
+    assert eyes > 100 and forehead == 0
+
+
+def test_strip_stats_rejects_strip_outside_image():
+    with pytest.raises(ValueError, match="ngoài ảnh"):
+        strip_stats(banded_image(), EYE_ROW, PPI, 5.0, 6.0)
