@@ -1,0 +1,20 @@
+{
+  "files": {
+    "hog_svm": "hog_svm_roi.joblib",
+    "cnn": "cnn_resnet18_roi.pt"
+  },
+  "thresholds": {
+    "hog_svm": 0.52,
+    "cnn": 0.8
+  },
+  "geometry": {
+    "up": 0.8,
+    "down": 1.0,
+    "half_w": 1.5,
+    "out_w": 320
+  },
+  "cnn_arch": "resnet18",
+  "meta": {
+    "dataset": "v12_s80-10-10_seed42"
+  }
+}
