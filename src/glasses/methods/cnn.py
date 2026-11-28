@@ -221,3 +221,32 @@ class CnnMethod(Method):
             raise RuntimeError("chưa fit")
         loader = self._loader(df, kind, train=False, transform=transform)
         return self._predict_loader(self.model, loader, self._dev())
+
+    @classmethod
+    def from_checkpoint(cls, ckpt_path, arch="resnet18", device=None):
+        """Dựng lại mô hình đã huấn luyện từ file trọng số (dùng cho demo, không cần dữ liệu huấn luyện)."""
+        import torch
+        m = cls(None, arch=arch, pretrained=False, device=device)
+        dev = m._dev()
+        model = build_model(arch, pretrained=False)
+        model.load_state_dict(torch.load(ckpt_path, map_location=dev))
+        m.model = model.to(dev).eval()
+        return m
+
+    def predict_images(self, images, kind="roi", batch_size=32):
+        """Xác suất nhãn 1 cho danh sách ảnh BGR ĐÃ CẮT (dùng cho demo, không cần manifest)."""
+        import torch
+        from PIL import Image
+        from torchvision import transforms as T
+        if self.model is None:
+            raise RuntimeError("chưa fit")
+        if len(images) == 0:
+            return np.zeros(0)
+        tf = T.Compose([T.ToTensor(), T.Normalize(MEAN, STD)])
+        dev, out = self._dev(), []
+        with torch.no_grad():
+            for i in range(0, len(images), batch_size):
+                x = torch.stack([tf(Image.fromarray(cv2.cvtColor(im, cv2.COLOR_BGR2RGB))) for im in images[i:i + batch_size]]).to(dev)
+                with torch.autocast(device_type=dev, dtype=torch.float16, enabled=(dev == "cuda")):
+                    out.append(torch.sigmoid(self.model(x).float().squeeze(1)).cpu())
+        return torch.cat(out).numpy()

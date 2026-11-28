@@ -41,6 +41,11 @@ class HogSvm(Method):
             self._hog[kind] = (make_hog(size, self.cell), size)
         return self._hog[kind]
 
+    def _feature(self, img, kind):
+        """Vector HOG của một ảnh BGR đã cắt."""
+        hog, size = self._hog_for(kind, (img.shape[1], img.shape[0]))
+        return hog_features(img, hog, size)
+
     def features(self, df, kind, transform=None):
         """Ma trận (n, d) float32: mỗi hàng là HOG của một ảnh của df, đúng thứ tự."""
         if transform is not None and (self.eye_row is None or kind not in self.eye_row):
@@ -52,8 +57,7 @@ class HogSvm(Method):
                 raise FileNotFoundError(row_path(self.data_root, kind, r))
             if transform is not None:
                 img = transform(img, i, self.eye_row[kind])
-            hog, size = self._hog_for(kind, (img.shape[1], img.shape[0]))
-            rows.append(hog_features(img, hog, size))
+            rows.append(self._feature(img, kind))
         return np.stack(rows)
 
     # ---- huấn luyện ----
@@ -83,4 +87,13 @@ class HogSvm(Method):
         if self.model is None:
             raise RuntimeError("chưa fit")
         s = self.model.decision_function(self.features(df, kind, transform)).reshape(-1, 1)
+        return self.calibrator.predict_proba(s)[:, 1]
+
+    def predict_images(self, images, kind="roi"):
+        """Xác suất nhãn 1 cho danh sách ảnh BGR ĐÃ CẮT (dùng cho demo, không cần manifest)."""
+        if self.model is None:
+            raise RuntimeError("chưa fit")
+        if len(images) == 0:
+            return np.zeros(0)
+        s = self.model.decision_function(np.stack([self._feature(im, kind) for im in images])).reshape(-1, 1)
         return self.calibrator.predict_proba(s)[:, 1]
