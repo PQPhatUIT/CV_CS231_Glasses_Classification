@@ -82,3 +82,13 @@ def test_transform_without_eye_row_is_rejected(dataset):
     m.eye_row = None
     with pytest.raises(ValueError, match="eye_row"):
         m.predict_score(va, "roi", transform=lambda img, idx, eye_row: img)
+
+
+def test_from_checkpoint_and_predict_images_match_predict_score(dataset, tmp_path):
+    root, tr, va = dataset
+    m = tiny(root, ckpt_dir=str(tmp_path)).fit(tr, va, "roi")
+    from glasses.methods.cnn import CnnMethod
+    loaded = CnnMethod.from_checkpoint(str(tmp_path / "cnn_resnet18_roi.pt"), device="cpu")
+    imgs = [cv2.imread(image_path(root, "roi", r.split, r.label, r.name)) for r in va.itertuples()]
+    assert np.allclose(loaded.predict_images(imgs), m.predict_score(va, "roi"), atol=1e-4)
+    assert loaded.predict_images([]).shape == (0,)
