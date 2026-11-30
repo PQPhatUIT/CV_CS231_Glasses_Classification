@@ -9,6 +9,8 @@ from typing import Any
 import cv2
 import gradio as gr
 import numpy as np
+import matplotlib.pyplot as plt
+from PIL import Image, ImageDraw, ImageFont
 
 # Make the repository's src/ package importable when this file is run directly.
 ROOT = Path(__file__).resolve().parent
@@ -49,17 +51,49 @@ def _decision_text(decisions: Any, scores: Any, key: str, threshold: float) -> s
     return "Có kính" if probability >= threshold else "Không kính"
 
 
+def _load_unicode_font(size: int):
+    """Load a font with Vietnamese glyph support on Windows/Linux."""
+    candidates = [
+        ROOT / "fonts" / "DejaVuSans.ttf",
+        Path("C:/Windows/Fonts/arial.ttf"),
+        Path("C:/Windows/Fonts/segoeui.ttf"),
+        Path("C:/Windows/Fonts/tahoma.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"),
+    ]
+    for font_path in candidates:
+        try:
+            if font_path.is_file():
+                return ImageFont.truetype(str(font_path), size=size)
+        except OSError:
+            pass
+    # Pillow's default font is only a last-resort fallback; normal Windows
+    # installations should use Arial/Segoe UI above.
+    return ImageFont.load_default()
+
+
 def _annotate(frame_rgb: np.ndarray, title: str,
               color=(40, 220, 80)) -> np.ndarray:
-    image = frame_rgb.copy()
-    x2 = max(8, min(image.shape[1] - 8, 900))
-    y2 = max(8, min(image.shape[0] - 8, 48))
-    cv2.rectangle(image, (8, 8), (x2, y2), (20, 20, 20), -1)
-    cv2.putText(
-        image, title[:110], (18, min(35, max(20, image.shape[0] - 5))),
-        cv2.FONT_HERSHEY_SIMPLEX, 0.58, color, 2, cv2.LINE_AA
-    )
-    return image
+    """Draw a Vietnamese-safe status banner using Pillow instead of cv2.putText."""
+    image = Image.fromarray(np.asarray(frame_rgb, dtype=np.uint8).copy()).convert("RGB")
+    draw = ImageDraw.Draw(image)
+    font_size = max(14, min(24, image.width // 32))
+    font = _load_unicode_font(font_size)
+    text = str(title)
+
+    # Fit long status text inside the image without cutting Vietnamese accents.
+    max_text_width = max(20, image.width - 32)
+    while font_size > 10 and draw.textbbox((0, 0), text, font=font)[2] > max_text_width:
+        font_size -= 1
+        font = _load_unicode_font(font_size)
+
+    bbox = draw.textbbox((0, 0), text, font=font)
+    text_height = bbox[3] - bbox[1]
+    banner_height = max(40, text_height + 18)
+    banner_right = max(8, image.width - 8)
+    draw.rectangle((8, 8, banner_right, min(image.height - 1, 8 + banner_height)), fill=(20, 20, 20))
+    draw.text((18, 14 - bbox[1]), text, font=font, fill=tuple(map(int, color)))
+    return np.asarray(image)
 
 
 def _as_rgb(image: np.ndarray | None) -> np.ndarray | None:
@@ -78,6 +112,46 @@ def _as_rgb(image: np.ndarray | None) -> np.ndarray | None:
         arr = np.nan_to_num(arr)
         arr = np.clip(arr, 0, 255).astype(np.uint8)
     return np.ascontiguousarray(arr)
+
+
+def _probability_chart(cnn_p, hog_p, cnn_threshold, hog_threshold):
+    """Create a compact probability chart; values are probabilities of wearing glasses."""
+    fig, ax = plt.subplots(figsize=(6.2, 3.2))
+    names = ["CNN ResNet18", "HOG-SVM"]
+    values = [cnn_p, hog_p]
+    thresholds = [cnn_threshold, hog_threshold]
+    x = np.arange(len(names))
+    plotted = [0.0 if value is None else value * 100.0 for value in values]
+    bars = ax.bar(x, plotted, width=0.52)
+    for i, (bar, value, threshold) in enumerate(zip(bars, values, thresholds)):
+        if value is None:
+            ax.text(bar.get_x() + bar.get_width()/2, 3, "Chưa có dữ liệu", ha="center", va="bottom", fontsize=8, rotation=0)
+        else:
+            ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 2,
+                    f"{value:.2%}", ha="center", va="bottom", fontsize=9)
+        ax.hlines(threshold * 100.0, i - 0.30, i + 0.30,
+                  linestyles="--", linewidth=1.5)
+    ax.set_xticks(x, names)
+    ax.set_ylim(0, 115)
+    ax.set_ylabel("Xác suất đeo kính (%)")
+    ax.set_title("Xác suất dự đoán và ngưỡng phân loại")
+    ax.grid(axis="y", alpha=0.25)
+    ax.legend(["Ngưỡng phân loại"], loc="upper right", frameon=False)
+    fig.tight_layout()
+    return fig
+
+
+def _metric_text(metrics, key, unit=""):
+    value = metrics.get(key) if isinstance(metrics, dict) else None
+    try:
+        value = float(value)
+        if not np.isfinite(value):
+            return "Chưa có"
+        if key == "coverage":
+            return f"{value:.0%}"
+        return f"{value:.1f}{unit}"
+    except (TypeError, ValueError):
+        return "Chưa có"
 
 
 def build_app(bundle_dir: Path, face_model: Path, device: str) -> gr.Blocks:
@@ -109,7 +183,7 @@ def build_app(bundle_dir: Path, face_model: Path, device: str) -> gr.Blocks:
         """Run the same full-frame predictor for webcam and uploaded images."""
         frame_rgb = _as_rgb(image_rgb)
         if frame_rgb is None:
-            return None, None, "Vui lòng cung cấp ảnh RGB hợp lệ."
+            return None, None, "Vui lòng cung cấp ảnh RGB hợp lệ.", None
 
         # The project predictor expects a BGR full frame.
         frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
@@ -122,6 +196,7 @@ def build_app(bundle_dir: Path, face_model: Path, device: str) -> gr.Blocks:
                 None,
                 f"### Lỗi khi dự đoán\n`{type(exc).__name__}: {exc}`\n\n"
                 "Kiểm tra terminal để xem chi tiết.",
+                None,
             )
 
         status = getattr(result, "status", "unknown")
@@ -130,6 +205,7 @@ def build_app(bundle_dir: Path, face_model: Path, device: str) -> gr.Blocks:
         decisions = getattr(result, "decisions", {}) or {}
         roi = getattr(result, "roi", None)
         label = getattr(result, "label", None)
+        metrics = getattr(result, "metrics", {}) or {}
 
         cnn_p = _probability(scores, "cnn")
         hog_p = _probability(scores, "hog_svm")
@@ -148,7 +224,7 @@ def build_app(bundle_dir: Path, face_model: Path, device: str) -> gr.Blocks:
         primary_text = str(label) if label is not None else cnn_decision
         overlay = _annotate(
             frame_rgb,
-            f"{source_name} | CNN (ket qua chinh): {primary_text} | {agreement}",
+            f"{source_name} | CNN (kết quả chính): {primary_text} | {agreement}",
         )
 
         roi_rgb = None
@@ -171,6 +247,12 @@ def build_app(bundle_dir: Path, face_model: Path, device: str) -> gr.Blocks:
             f"- **HOG-SVM:** **{hog_decision}** — "
             f"xác suất: **{fmt_prob(hog_p)}** (ngưỡng {hog_threshold:.2f})",
             f"- **So sánh:** **{agreement}**",
+            "",
+            "### Thông số khuôn mặt",
+            f"- **IOD (khoảng cách hai mắt):** {_metric_text(metrics, 'iod', ' px')}",
+            f"- **Yaw (quay ngang):** {_metric_text(metrics, 'yaw', '°')}",
+            f"- **Pitch (cúi/ngẩng):** {_metric_text(metrics, 'pitch', '°')}",
+            f"- **ROI coverage:** {_metric_text(metrics, 'coverage', '')}",
         ]
         if message:
             details.append(f"- **Thông báo:** {message}")
@@ -182,16 +264,17 @@ def build_app(bundle_dir: Path, face_model: Path, device: str) -> gr.Blocks:
                 "\nKhông phát hiện được khuôn mặt. Hãy chọn ảnh thấy rõ mặt, "
                 "không bị che khuất và đủ sáng."
             )
-        return overlay, roi_rgb, "\n".join(details)
+        chart = _probability_chart(cnn_p, hog_p, cnn_threshold, hog_threshold)
+        return overlay, roi_rgb, "\n".join(details), chart
 
     def infer_webcam(frame: np.ndarray | None):
         if frame is None:
-            return None, None, "Đang chờ hình ảnh từ webcam..."
+            return None, None, "Đang chờ hình ảnh từ webcam...", None
         return predict_rgb_image(frame, "Webcam")
 
     def infer_upload(image: np.ndarray | None):
         if image is None:
-            return None, None, "Hãy tải ảnh lên rồi nhấn **Dự đoán**."
+            return None, None, "Hãy tải ảnh lên rồi nhấn **Dự đoán**.", None
         return predict_rgb_image(image, "Ảnh tải lên")
 
     with gr.Blocks(title="Glasses Classification - CNN vs HOG-SVM") as app:
@@ -217,10 +300,11 @@ def build_app(bundle_dir: Path, face_model: Path, device: str) -> gr.Blocks:
                 with gr.Row():
                     webcam_roi = gr.Image(type="numpy", label="ROI vùng mắt")
                     webcam_result = gr.Markdown("Đang chờ webcam...")
+                webcam_chart = gr.Plot(label="Biểu đồ xác suất")
                 webcam.stream(
                     fn=infer_webcam,
                     inputs=webcam,
-                    outputs=[webcam_annotated, webcam_roi, webcam_result],
+                    outputs=[webcam_annotated, webcam_roi, webcam_result, webcam_chart],
                     stream_every=0.25,
                     concurrency_limit=1,
                 )
@@ -249,10 +333,11 @@ def build_app(bundle_dir: Path, face_model: Path, device: str) -> gr.Blocks:
                     upload_result = gr.Markdown(
                         "Tải ảnh lên rồi nhấn **Dự đoán**."
                     )
+                upload_chart = gr.Plot(label="Biểu đồ xác suất")
                 run_upload.click(
                     fn=infer_upload,
                     inputs=upload,
-                    outputs=[upload_annotated, upload_roi, upload_result],
+                    outputs=[upload_annotated, upload_roi, upload_result, upload_chart],
                     concurrency_limit=1,
                 )
                 gr.Markdown(
